@@ -205,6 +205,45 @@ class TestTruncateQuoteText:
         assert truncated
         assert short_line not in result
 
+    def test_single_line_emoji_overflow_within_budget(self) -> None:
+        emoji_text = "🧪" * 3000
+        result, truncated = _truncate_quote_text(emoji_text)
+        assert truncated
+        assert _utf16_len(result) <= _EXPQUOTE_MAX_RENDERED
+
+    def test_multiline_prefix_with_emoji_overflow_within_budget(self) -> None:
+        prefix = "prefix line\n" * 10
+        text = prefix + ("🧪" * 3000)
+        result, truncated = _truncate_quote_text(text)
+        assert truncated
+        assert _utf16_len(result) <= _EXPQUOTE_MAX_RENDERED
+
+    def test_odd_remaining_surrogate_pair_boundary(self) -> None:
+        suffix_len = _utf16_len("\n… (truncated)")
+        budget = _EXPQUOTE_MAX_RENDERED - suffix_len
+        # Leave remaining = _MIN_PARTIAL_LINE_LEN + 1 (odd when _MIN_PARTIAL_LINE_LEN is even)
+        target_remaining = _MIN_PARTIAL_LINE_LEN + 1
+        prefix_len = budget - 1 - target_remaining
+        text = ("a" * prefix_len) + "\n" + ("🧪" * 100)
+        result, truncated = _truncate_quote_text(text)
+        assert truncated
+        assert _utf16_len(result) <= _EXPQUOTE_MAX_RENDERED
+        # Ensure no unpaired surrogate code points remain
+        result.encode("utf-16-le").decode("utf-16-le")
+
+    def test_convert_to_entities_emoji_quote_offsets_valid(self) -> None:
+        md = f"lead 🌍 {EXP_START}{'🧪' * 3000}{EXP_END} **after**"
+        text, entities = convert_to_entities(md)
+        assert _utf16_len(text) <= _EXPQUOTE_MAX_RENDERED + 30
+        exp = [e for e in entities if e.type == MessageEntity.EXPANDABLE_BLOCKQUOTE]
+        bold = [e for e in entities if e.type == MessageEntity.BOLD]
+        assert len(exp) == 1
+        assert len(bold) == 1
+        assert _extract_utf16(text, exp[0].offset, exp[0].length).endswith(
+            "… (truncated)"
+        )
+        assert _extract_utf16(text, bold[0].offset, bold[0].length) == "after"
+
 
 class TestStripIndentedCodeBlocks:
     @pytest.mark.parametrize(
