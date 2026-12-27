@@ -35,7 +35,7 @@ from ...telegram_rate_limiter import retry_after_seconds
 from .. import topic_pause
 from ...thread_router import thread_router
 from ...topic_state_registry import topic_state
-from ...window_resolver import resolve_window_alias
+from ...window_resolver import on_aliases_pruned, resolve_window_alias
 from ...multiplexer.window_liveness import is_window_live, reset_window_liveness
 from ...utils import task_done_callback
 from ...tts import TtsSynthesisError, get_synthesizer, prepare_tts_text
@@ -98,6 +98,155 @@ _QUEUE_RATE_LIMIT_LOG_COOLDOWN_SECONDS = 30.0
 
 # Per-user message queues and worker tasks
 _message_queues: dict[int, asyncio.Queue[MessageTask]] = {}
+# Per-user, per-window undelivered-work ledger (issue #432). The queue's
+# own unfinished counter is per user, so the interactive path used to wait
+# for every topic's work before rendering a question's keyboard. This
+# ledger mirrors the same puts and settles per window, so that wait can be
+# scoped to one window. Internal drain-and-requeue pairs are net zero for
+# both counters and deliberately skip it; an in-flight task counts until
+# its settle, matching the queue's own semantics.
+_window_unfinished: dict[int, dict[str, int]] = {}
+_window_drained_events: dict[tuple[int, str], asyncio.Event] = {}
+
+
+def _window_ledger_key(window_id: str | None) -> str:
+    # The ledger keys on the RAW window id, with no alias resolution:
+    # put, settle and wait all share the exact string the task carries,
+    # so no resolution can drift between them (issue #432). An alias
+    # redirect supersedes the binding's window id; content enqueued
+    # before the supersession is foreign to the new key by construction
+    # and is covered by the accepted supersession boundary (TASK-72
+    # gate 8).
+    return window_id or ""
+
+
+def _track_window_put(user_id: int, window_id: str | None) -> None:
+    """Count the work under the task's raw window id.
+
+    Put, settle and wait all key on the exact raw string, with no alias
+    resolution anywhere in the ledger: the drift class that resolution
+    would introduce (issue #432) is eliminated by construction.
+    """
+    key = _window_ledger_key(window_id)
+    counts = _window_unfinished.setdefault(user_id, {})
+    counts[key] = counts.get(key, 0) + 1
+    event = _window_drained_events.get((user_id, key))
+    if event is not None:
+        event.clear()
+
+
+_window_underflow_log_last_at: dict[tuple[int, str], float] = {}
+
+
+def _discard_pruned_alias_keys(pruned: list[str]) -> None:
+    """Drop ledger state stranded on pruned aliases (observer hook).
+
+    A redirect landing between a task's put and its settle leaves a
+    phantom count on the dead key; when the resolver prunes that alias,
+    this sweep removes the phantom so a later id reuse cannot inherit
+    it. Waiters, if any, are released: the key is dead by definition.
+    """
+    dead = set(pruned)
+    if not dead:
+        return
+    for user_id in list(_window_unfinished):
+        bucket = _window_unfinished[user_id]
+        for key in [k for k in bucket if k in dead]:
+            bucket.pop(key, None)
+            event = _window_drained_events.pop((user_id, key), None)
+            if event is not None:
+                # Release parked waiters: the count is gone with the key,
+                # so their re-check loop observes zero and returns.
+                event.set()
+            _window_underflow_log_last_at.pop((user_id, key), None)
+        if not bucket:
+            _window_unfinished.pop(user_id, None)
+
+
+on_aliases_pruned(_discard_pruned_alias_keys)
+_WINDOW_UNDERFLOW_LOG_COOLDOWN_S = 30.0
+
+
+def _track_window_done(user_id: int, window_id: str | None) -> None:
+    key = _window_ledger_key(window_id)
+    counts = _window_unfinished.setdefault(user_id, {})
+    previous = counts.get(key, 0)
+    now = time.monotonic()
+    stamp = _window_underflow_log_last_at.get((user_id, key))
+    if (
+        stamp is not None
+        and now - stamp > _WINDOW_UNDERFLOW_LOG_COOLDOWN_S
+        and previous > 0
+    ):
+        # A stale stamp on a key that drained long ago ages out here too,
+        # so the dict cannot accumulate one entry per ever-underflowed key.
+        _window_underflow_log_last_at.pop((user_id, key), None)
+        stamp = None
+    if previous <= 0 and (
+        stamp is None or now - stamp > _WINDOW_UNDERFLOW_LOG_COOLDOWN_S
+    ):
+        # The design rests on balance: a settle without a matching put is
+        # a bug worth seeing, not silently clamping away. Cooldown so a
+        # persistent misattribution cannot flood the journal.
+        _window_underflow_log_last_at[(user_id, key)] = now
+        logger.warning(
+            "Window work ledger underflow",
+            user_id=user_id,
+            window_id=key,
+        )
+    remaining = max(0, previous - 1)
+    if remaining == 0:
+        counts.pop(key, None)
+        if not counts:
+            # The user bucket dies with its last window.
+            _window_unfinished.pop(user_id, None)
+        event = _window_drained_events.pop((user_id, key), None)
+        if event is not None:
+            event.set()
+        stamp = _window_underflow_log_last_at.get((user_id, key))
+        if stamp is not None and now - stamp > _WINDOW_UNDERFLOW_LOG_COOLDOWN_S:
+            # The stamp ages out with the cooldown it enforces: a legit
+            # drain must not reset it, or chronic misattribution
+            # interleaved with normal drains would log per-orphan.
+            _window_underflow_log_last_at.pop((user_id, key), None)
+    else:
+        counts[key] = remaining
+
+
+async def wait_window_drained(user_id: int, window_id: str | None) -> None:
+    """Wait until this window has no queued or in-flight delivery work.
+
+    The interactive path uses this so a question's keyboard renders after
+    its own topic's already-queued messages, without waiting for the
+    user's other topics (issue #432).
+    """
+    # Loop with a count re-check and a per-iteration key re-resolve: the done side pops the event before
+    # setting it, so a put landing between the settle and this waiter's
+    # resumption finds no event to clear. Without the re-check the waiter
+    # would wake from the already-set event while fresh work is still
+    # outstanding (the stdlib Queue.join this replaces is immune because
+    # its put clears the finished event and join loops on the count).
+    while True:
+        key = _window_ledger_key(window_id)
+        if _window_unfinished.get(user_id, {}).get(key, 0) == 0:
+            return
+        event = _window_drained_events.get((user_id, key))
+        if event is None:
+            event = asyncio.Event()
+            _window_drained_events[(user_id, key)] = event
+        try:
+            await event.wait()
+        except asyncio.CancelledError:
+            # A timed-out or cancelled waiter leaves its event ownerless;
+            # drop it unless a fresh put or another waiter still needs it.
+            if (
+                _window_unfinished.get(user_id, {}).get(key, 0) == 0
+                and _window_drained_events.get((user_id, key)) is event
+            ):
+                _window_drained_events.pop((user_id, key), None)
+            raise
+
+
 _queue_workers: dict[int, asyncio.Task[None]] = {}
 _queue_locks: dict[int, asyncio.Lock] = {}  # Protect drain/refill operations
 
@@ -199,6 +348,7 @@ async def purge_source_tasks(
             ):
                 removed.append(task)
                 queue.task_done()
+                _track_window_done(user_id, task.window_id)
             else:
                 retained.append(task)
         for task in retained:
@@ -673,6 +823,7 @@ async def _dispatch(
                 _, dropped = await _coalesce_status_updates(queue, st, lock, user_id)
                 for _ in range(dropped):
                     queue.task_done()
+                    _track_window_done(user_id, st.window_id)
                 return DispatchResult(0, DeliveryOutcome.INTENTIONALLY_DROPPED)
             await _flush_batch_for_task(user_id, st, client)
             collapsed_task, dropped = await _coalesce_status_updates(
@@ -681,6 +832,7 @@ async def _dispatch(
             if dropped > 0:
                 for _ in range(dropped):
                     queue.task_done()
+                    _track_window_done(user_id, st.window_id)
             await process_status_update(client, user_id, collapsed_task)
             return DispatchResult(0, DeliveryOutcome.DELIVERED)
         case StatusClearTask() as cl:
@@ -850,6 +1002,8 @@ async def _dispatch_with_retry(
                 structlog.contextvars.clear_contextvars()
                 for _ in range(dispatch_state.extra_task_done):
                     queue.task_done()
+                    # Merged extras drained from this window's backlog.
+                    _track_window_done(user_id, state.task.window_id)
                 state.merged_receipts = dispatch_state.merged_receipts
         if outcome is not None:
             return outcome
@@ -906,6 +1060,7 @@ async def _message_queue_worker(client: TelegramClient, user_id: int) -> None:
                 _record_content_delivery(user_id, retry_state.task)
                 _inflight_count -= 1
                 queue.task_done()
+                _track_window_done(user_id, retry_state.task.window_id)
         except asyncio.CancelledError:
             logger.debug("Message queue worker cancelled for user %s", user_id)
             break
@@ -1120,6 +1275,7 @@ async def enqueue_content_message(
         topic_revision=topic_pause.revision(user_id, thread_id, chat_id),
     )
     queue.put_nowait(task)
+    _track_window_put(user_id, window_id)
     return True
 
 
@@ -1172,6 +1328,7 @@ async def enqueue_status_update(
         )
 
     queue.put_nowait(task)
+    _track_window_put(user_id, window_id)
 
 
 @topic_state.register("topic")
@@ -1214,6 +1371,14 @@ async def shutdown_workers(drain_timeout: float = 10.0) -> None:
     _queue_workers.clear()
     _message_queues.clear()
     _queue_locks.clear()
+    for event in _window_drained_events.values():
+        # Release parked waiters: the workers are gone, no settle will
+        # ever fire, and the routing cap would hold the dispatch for the
+        # full window otherwise.
+        event.set()
+    _window_drained_events.clear()
+    _window_unfinished.clear()
+    _window_underflow_log_last_at.clear()
     _inflight_tasks.clear()
     _delivery_lags.clear()
     _rate_limit_log_last_at.clear()
