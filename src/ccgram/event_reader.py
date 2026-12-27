@@ -34,31 +34,39 @@ async def read_new_events(
     new_offset = current_offset
 
     try:
-        async with aiofiles.open(path, "r", encoding="utf-8") as f:
+        async with aiofiles.open(path, "rb") as f:
             await f.seek(0, 2)
             file_size = await f.tell()
             if current_offset > file_size:
                 current_offset = 0
                 new_offset = 0
             await f.seek(current_offset)
+            chunk = await f.read()
 
-            async for line in f:
-                line = line.strip()
+            if not chunk:
+                return [], current_offset
+
+            last_newline = chunk.rfind(b"\n")
+            if last_newline == -1:
+                return [], current_offset
+
+            complete_chunk = chunk[: last_newline + 1]
+            new_offset = current_offset + len(complete_chunk)
+
+            for raw_line in complete_chunk.splitlines():
+                line = raw_line.decode("utf-8", errors="replace").strip()
                 if not line:
-                    new_offset = await f.tell()
                     continue
                 try:
                     data = json.loads(line)
                 except json.JSONDecodeError:
                     logger.debug("Skipping malformed event line (invalid JSON)")
-                    new_offset = await f.tell()
                     continue
 
                 try:
                     record = parse_event_record(data)
                 except StateFileValidationError as exc:
                     logger.debug("Skipping invalid event record: %s", exc)
-                    new_offset = await f.tell()
                     continue
 
                 events.append(
@@ -70,7 +78,6 @@ async def read_new_events(
                         timestamp=record.ts,
                     )
                 )
-                new_offset = await f.tell()
 
     except OSError:
         logger.debug("Could not read events file %s", path)
