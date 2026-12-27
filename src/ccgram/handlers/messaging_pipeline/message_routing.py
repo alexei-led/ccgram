@@ -27,20 +27,25 @@ from ..interactive import (
 )
 from ..response_builder import build_response_parts
 from ..telegram_origin import consume_telegram_injection
-from .message_queue import enqueue_content_message, get_or_create_queue
+from .message_queue import (
+    enqueue_content_message,
+    get_or_create_queue,
+    wait_window_drained,
+)
 
 logger = structlog.get_logger()
 
 _MIN_THINKING_LENGTH = 20
 
-# This handler runs inline in the monitor's sequential dispatch, so an
-# unbounded queue.join() here freezes delivery for every session. Queue
-# counts cannot distinguish a send backing off from a wedged one (a single
-# queued item can retry for up to the 300s flood-control budget in
-# message_queue.py), so time is the only honest bound. Past this timeout we
-# accept a possible reorder of the interactive UI relative to queued
-# content, rather than stall monitor dispatch for every other session.
-_INTERACTIVE_QUEUE_JOIN_TIMEOUT_S = 90.0
+# This handler runs inline in the monitor's sequential dispatch, so the
+# pre-keyboard wait freezes delivery for every session. Queue counts cannot
+# distinguish a send backing off from a wedged one (a single queued item
+# can retry for up to the 300s flood-control budget in message_queue.py),
+# so time is the only honest bound, and past it we accept a possible
+# reorder of the interactive UI rather than stall the dispatch. The wait
+# is scoped to the question's own window (issue #432): other topics'
+# backlogs do not count, and the cap bounds only the question's window.
+_INTERACTIVE_WINDOW_DRAIN_TIMEOUT_S = 90.0
 
 # One draft per session/topic. Provider updates are cumulative snapshots, not deltas.
 _DRAFT_TTL_SECONDS = 25.0
@@ -233,15 +238,23 @@ async def handle_new_message(msg: NewMessage, client: TelegramClient) -> None:  
 
         if msg.tool_name in INTERACTIVE_TOOL_NAMES and msg.content_type == "tool_use":
             set_interactive_mode(user_id, window_id, thread_id, chat_id=chat_id)
-            # get_or_create_queue also creates the worker if missing. The
-            # worker catches every exception and always calls task_done, so
-            # in practice it only exits via cancellation (e.g. shutdown).
-            queue = get_or_create_queue(client, user_id)
+            # get_or_create_queue also creates the worker if missing; the
+            # worker is what settles the ledger the window wait consumes,
+            # so it must exist even though the wait no longer reads the
+            # queue. A cancelled worker leaves the window's ledger stuck
+            # at its last count; the routing cap bounds the stall.
+            get_or_create_queue(client, user_id)
             try:
-                await asyncio.wait_for(queue.join(), _INTERACTIVE_QUEUE_JOIN_TIMEOUT_S)
+                # Wait only this window's work (issue #432): the keyboard
+                # must render after the question's own topic's queued
+                # messages, while other topics' backlogs keep flowing.
+                await asyncio.wait_for(
+                    wait_window_drained(user_id, window_id),
+                    _INTERACTIVE_WINDOW_DRAIN_TIMEOUT_S,
+                )
             except asyncio.TimeoutError:
                 logger.warning(
-                    "Delivery queue still draining before interactive UI; "
+                    "Question window still draining before interactive UI; "
                     "proceeding so the monitor keeps dispatching",
                     user_id=user_id,
                     window_id=window_id,

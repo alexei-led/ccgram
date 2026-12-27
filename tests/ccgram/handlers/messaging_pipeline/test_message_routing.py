@@ -166,31 +166,39 @@ async def test_interactive_tool_use_handled_skips_enqueue(bot, mock_deps):
 
 
 async def test_interactive_dispatch_survives_never_draining_queue(bot, mock_deps):
-    # A per-user queue whose item never completes must not freeze the
-    # sequential monitor dispatch on queue.join().
-    queue: asyncio.Queue = asyncio.Queue()
-    queue.put_nowait(object())  # never task_done -> join() blocks forever
-    mock_deps["gmq"].return_value = queue
+    # Work of the question's own window that never settles must not freeze
+    # the sequential monitor dispatch: the window wait hits its cap and
+    # proceeds.
+    from ccgram.handlers.messaging_pipeline import message_queue as mq
+
     mock_deps["hui"].return_value = True
-    with patch.object(
-        message_routing,
-        "_INTERACTIVE_QUEUE_JOIN_TIMEOUT_S",
-        0.05,
-    ):
-        await asyncio.wait_for(
-            handle_new_message(
-                _make_msg(
-                    text="?",
-                    content_type="tool_use",
-                    tool_name="AskUserQuestion",
-                    tool_use_id="t1",
+    try:
+        mq._track_window_put(100, "@5")  # never settled -> wait blocks
+        with patch.object(
+            message_routing,
+            "_INTERACTIVE_WINDOW_DRAIN_TIMEOUT_S",
+            0.05,
+        ):
+            await asyncio.wait_for(
+                handle_new_message(
+                    _make_msg(
+                        text="?",
+                        content_type="tool_use",
+                        tool_name="AskUserQuestion",
+                        tool_use_id="t1",
+                    ),
+                    bot,
                 ),
-                bot,
-            ),
-            timeout=2.0,
-        )
-    mock_deps["hui"].assert_called_once()
-    mock_deps["eq"].assert_not_called()
+                timeout=2.0,
+            )
+        mock_deps["hui"].assert_called_once()
+        mock_deps["eq"].assert_not_called()
+    finally:
+        # The module ledger outlives the test loop: leave it clean or the
+        # next test's event clear() crosses loops.
+        mq._window_unfinished.clear()
+        mq._window_drained_events.clear()
+        mq._window_underflow_log_last_at.clear()
 
 
 async def test_interactive_tool_use_unhandled_falls_through(bot, mock_deps):
