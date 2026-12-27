@@ -116,6 +116,21 @@ def _convert_segment(text: str) -> tuple[str, list[TelegramEntity]]:
     return plain, tg_entities
 
 
+def _slice_utf16(text: str, max_units: int) -> str:
+    """Truncate text to at most max_units UTF-16 code units on code-point boundaries."""
+    if max_units <= 0 or not text:
+        return ""
+    out: list[str] = []
+    used = 0
+    for ch in text:
+        cost = _utf16_len(ch)
+        if used + cost > max_units:
+            break
+        out.append(ch)
+        used += cost
+    return "".join(out)
+
+
 def _truncate_quote_text(text: str) -> tuple[str, bool]:
     """Truncate expandable quote text to fit within budget.
 
@@ -135,7 +150,9 @@ def _truncate_quote_text(text: str) -> tuple[str, bool]:
         if total_len + line_cost > budget:
             remaining = budget - total_len - 1  # -1 for newline
             if remaining > _MIN_PARTIAL_LINE_LEN:
-                built.append(line[:remaining])
+                partial = _slice_utf16(line, remaining)
+                if partial:
+                    built.append(partial)
             built.append("… (truncated)")
             return "\n".join(built), True
         built.append(line)
