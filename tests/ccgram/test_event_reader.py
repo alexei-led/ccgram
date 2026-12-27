@@ -127,7 +127,9 @@ async def test_returns_hook_event_dataclass(tmp_path: Path) -> None:
 async def test_partial_line_at_eof_is_not_lost_on_next_append(tmp_path: Path) -> None:
     """An unterminated JSONL line at EOF must not advance the offset past it."""
     path = tmp_path / "events.jsonl"
-    partial = '{"schema_version":1,"event":"Stop","window_key":"ccgram:@0","session_id":"s1"'
+    partial = (
+        '{"schema_version":1,"event":"Stop","window_key":"ccgram:@0","session_id":"s1"'
+    )
     path.write_text(partial, encoding="utf-8")
 
     events, offset = await read_new_events(path, 0)
@@ -143,4 +145,3 @@ async def test_partial_line_at_eof_is_not_lost_on_next_append(tmp_path: Path) ->
     assert events[0].window_key == "ccgram:@0"
     assert events[0].session_id == "s1"
     assert new_offset == path.stat().st_size
-

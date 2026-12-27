@@ -34,14 +34,14 @@ async def read_new_events(
     new_offset = current_offset
 
     try:
-            async with aiofiles.open(path, "rb") as f:
-                await f.seek(0, 2)
-                file_size = await f.tell()
-                if current_offset > file_size:
-                    current_offset = 0
-                    new_offset = 0
-                await f.seek(current_offset)
-                chunk = await f.read()
+        async with aiofiles.open(path, "rb") as f:
+            await f.seek(0, 2)
+            file_size = await f.tell()
+            if current_offset > file_size:
+                current_offset = 0
+                new_offset = 0
+            await f.seek(current_offset)
+            chunk = await f.read()
 
             if not chunk:
                 return [], current_offset
